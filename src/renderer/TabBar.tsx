@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import type { TabColor } from './tabColors';
 import { tabColorCSS, tabColorLightCSS } from './tabColors';
 
@@ -20,11 +20,28 @@ interface TabBarProps {
   onToggleNoteMode: () => void;
   notesPanelOpen: boolean;
   onToggleNotesPanel: () => void;
+  memoryMode: boolean;
+  onToggleMemoryMode: () => void;
+  onOpenMemorySidebar: () => void;
   getIndicatorStatus: (tabId: string) => 'idle' | 'running' | 'waiting' | 'error' | 'completed';
   indicatorTick: number;
 }
 
-function TabBar({ tabs, activeTabId, onSwitch, onClose, onNewConversation, noteMode, onToggleNoteMode, notesPanelOpen, onToggleNotesPanel, getIndicatorStatus, indicatorTick }: TabBarProps) {
+function TabBar({ tabs, activeTabId, onSwitch, onClose, onNewConversation, noteMode, onToggleNoteMode, notesPanelOpen, onToggleNotesPanel, memoryMode, onToggleMemoryMode, onOpenMemorySidebar, getIndicatorStatus, indicatorTick }: TabBarProps) {
+  const [memMenuOpen, setMemMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!memMenuOpen) return;
+    const handler = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMemMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, [memMenuOpen]);
+
   return (
     <div className="tab-bar">
       <div className="tab-list">
@@ -38,7 +55,7 @@ function TabBar({ tabs, activeTabId, onSwitch, onClose, onNewConversation, noteM
             : '#cdd6f4';
 
           const indicator = tab.type === 'terminal' ? getIndicatorStatus(tab.tabId) : 'idle';
-          void indicatorTick; // re-render when indicators change
+          void indicatorTick;
 
           return (
             <div
@@ -74,6 +91,43 @@ function TabBar({ tabs, activeTabId, onSwitch, onClose, onNewConversation, noteM
           );
         })}
       </div>
+
+      {/* Memory indicator light */}
+      <button
+        className={`memory-indicator ${memoryMode ? 'on' : ''}`}
+        onClick={onToggleMemoryMode}
+        title={memoryMode ? '记忆模式：开' : '记忆模式：关'}
+      >
+        <span className="memory-indicator-ring" />
+      </button>
+
+      {/* MemoryTravel dropdown */}
+      <div className="mem-dropdown-wrapper" ref={menuRef}>
+        <button
+          className={`mem-dropdown-btn ${memMenuOpen ? 'active' : ''}`}
+          onClick={() => setMemMenuOpen(v => !v)}
+          title="MemoryTravel"
+        >
+          MT
+        </button>
+        {memMenuOpen && (
+          <div className="mem-dropdown-menu">
+            <button
+              className={`mem-dropdown-item ${memoryMode ? 'on' : ''}`}
+              onClick={() => { onToggleMemoryMode(); setMemMenuOpen(false); }}
+            >
+              {memoryMode ? '关闭记忆' : '开启记忆'}
+            </button>
+            <button
+              className="mem-dropdown-item"
+              onClick={() => { onOpenMemorySidebar(); setMemMenuOpen(false); }}
+            >
+              查看文档
+            </button>
+          </div>
+        )}
+      </div>
+
       <button
         className={`note-mode-btn${noteMode ? ' active' : ''}`}
         onClick={onToggleNoteMode}

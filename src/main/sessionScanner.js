@@ -224,7 +224,7 @@ function scanClaudeCodeSessions() {
       const sessionId = file.replace('.jsonl', '');
       const filePath = path.join(projectDir, file);
       const fileStat = statSafe(filePath);
-      if (!fileStat || fileStat.size < 100) continue; // skip tiny/empty files
+      if (!fileStat) continue;
 
       const meta = sessionMeta.get(sessionId);
       const title = extractTitleFromJsonl(filePath);

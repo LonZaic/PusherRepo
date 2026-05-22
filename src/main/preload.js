@@ -171,10 +171,93 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('weather-change', handler);
   },
 
+  onOpenCostPanel: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('open-cost-panel', handler);
+    return () => ipcRenderer.removeListener('open-cost-panel', handler);
+  },
+
+  onOpenMemoryTravel: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('open-memory-travel', handler);
+    return () => ipcRenderer.removeListener('open-memory-travel', handler);
+  },
+
   onNoteGenerated: (callback) => {
     const handler = (_event, note) => callback(note);
     ipcRenderer.on('note-generated', handler);
     return () => ipcRenderer.removeListener('note-generated', handler);
+  },
+
+  // Search Notes
+  searchNotes: (query, limit) => {
+    return ipcRenderer.invoke('search-notes', { query, limit });
+  },
+
+  // Memory
+  loadMemories: (filters) => {
+    return ipcRenderer.invoke('load-memories', filters || {});
+  },
+  searchMemories: (query, options) => {
+    return ipcRenderer.invoke('search-memories', { query, ...options });
+  },
+  addMemory: (entry) => {
+    return ipcRenderer.invoke('add-memory', entry);
+  },
+  updateMemory: (memoryId, updates) => {
+    return ipcRenderer.invoke('update-memory', { memoryId, updates });
+  },
+  deleteMemory: (memoryId) => {
+    return ipcRenderer.invoke('delete-memory', { memoryId });
+  },
+  extractMemory: (params) => {
+    return ipcRenderer.invoke('extract-memory', params);
+  },
+  onMemoryGenerated: (callback) => {
+    const handler = (_event, memory) => callback(memory);
+    ipcRenderer.on('memory-generated', handler);
+    return () => ipcRenderer.removeListener('memory-generated', handler);
+  },
+
+  // MemoryDoc persistence
+  loadMemoryDocs: () => {
+    return ipcRenderer.invoke('load-memory-docs');
+  },
+  saveAllMemoryDocs: (params) => {
+    return ipcRenderer.invoke('save-all-memory-docs', params);
+  },
+  deleteMemoryDoc: (docId) => {
+    return ipcRenderer.invoke('delete-memory-doc', { docId });
+  },
+
+  // Config Interchange
+  importConfig: (filePath) => {
+    return ipcRenderer.invoke('import-config', { filePath });
+  },
+  exportConfig: (configKey, cwd, memories, notes, toolDocs, projectInfo) => {
+    return ipcRenderer.invoke('export-config', { configKey, cwd, memories, notes, toolDocs, projectInfo });
+  },
+  syncAllConfigs: (cwd, memories, notes, toolDocs, projectInfo) => {
+    return ipcRenderer.invoke('sync-all-configs', { cwd, memories, notes, toolDocs, projectInfo });
+  },
+  readConfigFile: (configKey, cwd) => {
+    return ipcRenderer.invoke('read-config-file', { configKey, cwd });
+  },
+  getKnownConfigs: () => {
+    return ipcRenderer.invoke('get-known-configs');
+  },
+  onOpenConfigSync: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('open-config-sync', handler);
+    return () => ipcRenderer.removeListener('open-config-sync', handler);
+  },
+
+  // Handoff
+  buildHandoff: (params) => {
+    return ipcRenderer.invoke('build-handoff', params);
+  },
+  buildProjectState: (projectName) => {
+    return ipcRenderer.invoke('build-project-state', { projectName });
   },
 
   // File Diff
@@ -204,5 +287,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   resolvePath: (cwd, target) => {
     return ipcRenderer.invoke('resolve-path', cwd, target);
+  },
+
+  // Token & Cost
+  getSessionTokens: (sessionId, tool) => {
+    return ipcRenderer.invoke('get-session-tokens', { sessionId, tool });
+  },
+  getAllSessionTokens: () => {
+    return ipcRenderer.invoke('get-all-session-tokens');
+  },
+  getSessionQuestions: (sessionId, tool) => {
+    return ipcRenderer.invoke('get-session-questions', { sessionId, tool });
+  },
+  getSessionQADetail: (sessionId, tool, index) => {
+    return ipcRenderer.invoke('get-session-qa-detail', { sessionId, tool, index });
+  },
+  getMostRecentSession: () => {
+    return ipcRenderer.invoke('get-most-recent-session');
   },
 });

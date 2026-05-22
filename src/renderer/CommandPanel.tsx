@@ -74,6 +74,8 @@ interface CommandPanelProps {
   onOpenOCR?: () => void;
   onResumeSession?: (tool: string, id: string, command: string, cwd: string, projectPath: string) => void;
   onOpenFileDiff?: () => void;
+  autoDiffEnabled?: boolean;
+  onToggleAutoDiff?: () => void;
 }
 
 const SESSION_RESUME_COMMAND: Record<string, (id: string) => string> = {
@@ -106,7 +108,7 @@ function formatTimeAgo(ts: number): string {
   return new Date(ts).toLocaleDateString('zh-CN');
 }
 
-function CommandPanel({ onWriteCommand, writing, currentProjectPath, onProjectOpen, onOpenOCR, onResumeSession, onOpenFileDiff }: CommandPanelProps) {
+function CommandPanel({ onWriteCommand, writing, currentProjectPath, onProjectOpen, onOpenOCR, onResumeSession, onOpenFileDiff, autoDiffEnabled, onToggleAutoDiff }: CommandPanelProps) {
   const [activeTool, setActiveTool] = useState(TOOL_GROUPS[0]?.id ?? 'cc');
   const [activeTab, setActiveTab] = useState('');
   const [customCommands, setCustomCommands] = useState<CustomCommand[]>(loadCustomCommands);
@@ -526,6 +528,15 @@ function CommandPanel({ onWriteCommand, writing, currentProjectPath, onProjectOp
             title="识图：从图片中提取文字（Ctrl+Shift+V）"
           >
             识图
+          </button>
+        )}
+        {onToggleAutoDiff && (
+          <button
+            className={`workflow-btn workflow-autodiff-btn ${autoDiffEnabled ? 'active' : ''}`}
+            onClick={onToggleAutoDiff}
+            title={autoDiffEnabled ? '变更审查：开（AI 改代码后自动弹差异面板）' : '变更审查：关（点击开启）'}
+          >
+            {autoDiffEnabled ? '✓ 审查' : '审查'}
           </button>
         )}
       </div>

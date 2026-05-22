@@ -11,6 +11,11 @@ import APISettingsDialog from './APISettingsDialog';
 import FileDiffDialog from './FileDiffDialog';
 import WeatherEffect from './WeatherEffect';
 import type { WeatherType, WeatherIntensity } from './WeatherEffect';
+import CostPanel from './CostPanel';
+import QuestionNavStrip from './QuestionNavStrip';
+import QADetailOverlay from './QADetailOverlay';
+import AiInterventionBar from './AiInterventionBar';
+import MemorySidebar from './MemorySidebar';
 import { assignTabColor } from './tabColors';
 import type { TabColor } from './tabColors';
 import { addRecentCommand, addRecentProject } from './commandTracker';
@@ -38,7 +43,7 @@ function App() {
   const [themeVersion, setThemeVersion] = useState(0);
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrImageDataUrl, setOcrImageDataUrl] = useState<string | null>(null);
-  const termRef = useRef<{ focus: () => void }>(null);
+  const termRefs = useRef<Record<string, { focus: () => void; scrollToText: (text: string, targetIndex?: number) => number; scrollToBottom: () => void; scrollToLine: (line: number) => void } | undefined>>({});
 
   // Learning Notes state
   const [noteMode, setNoteMode] = useState(false);
@@ -46,6 +51,7 @@ function App() {
   const [apiSettingsOpen, setApiSettingsOpen] = useState(false);
   const [fileDiffOpen, setFileDiffOpen] = useState(false);
   const [fileDiffProjectPath, setFileDiffProjectPath] = useState<string | null>(null);
+  const [costPanelOpen, setCostPanelOpen] = useState(false);
 
   // Weather effect state (controlled via menu)
   const [weatherType, setWeatherType] = useState<WeatherType>('off');
@@ -67,12 +73,44 @@ function App() {
     return { provider: 'anthropic', apiKey: '', model: 'claude-sonnet-4-20250514', baseUrl: 'https://api.anthropic.com/v1/messages' };
   });
   const [noteStatus, setNoteStatus] = useState('');
+
+  // Memory mode (independent from note mode)
+  const [memoryMode, setMemoryMode] = useState(() => {
+    try { return localStorage.getItem('memory-mode') === 'true'; }
+    catch { return false; }
+  });
+  const memoryModeRef = useRef(memoryMode);
+  memoryModeRef.current = memoryMode;
+
+  // MemoryTravel state
+  const [memorySidebarOpen, setMemorySidebarOpen] = useState(false);
+  const [memories, setMemories] = useState<MemoryEntry[]>([]);
+  const [memoryDocs, setMemoryDocs] = useState<MemoryDoc[]>([]);
+  const [historicalSessions, setHistoricalSessions] = useState<{ id: string; tool: string; title: string }[]>([]);
+
+  // Auto-diff: detect AI file changes and show toast
+  const [autoDiffEnabled, setAutoDiffEnabled] = useState(() => {
+    try { return localStorage.getItem('auto-diff-enabled') === 'true'; }
+    catch { return false; }
+  });
+  const [diffToast, setDiffToast] = useState<{ tabId: string; dir: string; files: string[] } | null>(null);
+
+  // AI intervention: correction queue
+  const [correctionQueued, setCorrectionQueued] = useState<string | null>(null);
+
+  // Q&A detail overlay
+  const [qaDetailView, setQaDetailView] = useState<{ sessionId: string; tool: string; index: number } | null>(null);
+
+  // Track buffer line numbers and text for each command, per tab — enables precise scroll targeting
+  const commandLinePositions = useRef<Record<string, { line: number; text: string }[]>>({});
+
   const convMonitorRef = useRef({
     phase: 'idle' as 'idle' | 'collecting' | 'summarizing',
     question: '',
     answerBuffer: '',
     tabId: '',
     tabName: '',
+    triggeredByNotes: false,
     silenceTimer: null as ReturnType<typeof setTimeout> | null,
     maxWaitTimer: null as ReturnType<typeof setTimeout> | null,
   });
@@ -93,6 +131,10 @@ function App() {
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
 
+  // Track active AI session per tab: tabId → { sessionId, tool }
+  const tabSessions = useRef<Record<string, { sessionId: string; tool: string }>>({});
+  const [sessionTick, setSessionTick] = useState(0);
+
   const getIndicatorStatus = useCallback((tabId: string): IndicatorStatus => {
     return tabIndicators.current[tabId]?.status || 'idle';
   }, []);
@@ -107,33 +149,114 @@ function App() {
 
     if (!apiConfig.apiKey) {
       setNoteStatus('API key not configured. Open Settings to configure.');
-      convMonitorRef.current = { phase: 'idle', question: '', answerBuffer: '', tabId: '', tabName: '', silenceTimer: null, maxWaitTimer: null };
+      convMonitorRef.current = { phase: 'idle', question: '', answerBuffer: '', tabId: '', tabName: '', triggeredByNotes: false, silenceTimer: null, maxWaitTimer: null };
       setTimeout(() => setNoteStatus(''), 4000);
       return;
     }
 
-    setNoteStatus('Generating note...');
+    const doNotes = monitor.triggeredByNotes;
+    const doMemory = memoryModeRef.current;
+
+    if (doNotes) setNoteStatus('Generating note...');
+    if (doMemory && !doNotes) setNoteStatus('Extracting project memory...');
 
     try {
-      const result = await window.electronAPI.summarizeQA({
-        question: monitor.question,
-        answer: monitor.answerBuffer,
-        tabId: monitor.tabId,
-        tabName: monitor.tabName,
-        config: apiConfig,
-      });
+      // Note generation (only when triggered by noteMode)
+      if (doNotes) {
+        const result = await window.electronAPI.summarizeQA({
+          question: monitor.question,
+          answer: monitor.answerBuffer,
+          tabId: monitor.tabId,
+          tabName: monitor.tabName,
+          config: apiConfig,
+        });
 
-      if (result.error) {
-        setNoteStatus('Note generation failed: ' + result.error);
-      } else if (result.note) {
-        setNotes(prev => [result.note!, ...prev]);
-        setNoteStatus('Note generated: ' + result.note.title);
+        if (result.error) {
+          setNoteStatus('Note generation failed: ' + result.error);
+        } else if (result.note) {
+          setNotes(prev => [result.note!, ...prev]);
+          setNoteStatus('Note generated: ' + result.note.title);
+        }
+      }
+
+      // Memory extraction (when memoryMode is on, regardless of noteMode)
+      if (doMemory) {
+        try {
+          const tabProject = activeTab?.projectPath || null;
+          const projectName = tabProject || activeTab?.name || 'general';
+
+          const memResult = await window.electronAPI.extractMemory({
+            question: monitor.question,
+            answer: monitor.answerBuffer,
+            config: apiConfig,
+            projectName,
+          });
+
+          // Use AI-identified projects, merged with tab's projectPath
+          const aiProjects: string[] = memResult.projects || [];
+          const allProjects = [...new Set([
+            ...aiProjects,
+            ...(tabProject ? [tabProject] : [])
+          ])];
+
+          // Ensure docs exist for all identified projects
+          if (allProjects.length > 0) {
+            const now = Date.now();
+            setMemoryDocs(prev => {
+              let updated = [...prev];
+              for (const proj of allProjects) {
+                if (!updated.some(d => d.projectName === proj)) {
+                  updated.push({
+                    id: `memdoc-${Date.now()}-${proj.slice(0, 8)}`,
+                    name: proj,
+                    content: '',
+                    projectName: proj,
+                    conversationType: 'project',
+                    updatedAt: now,
+                  });
+                }
+              }
+              return updated;
+            });
+          }
+
+          if (memResult.entries && memResult.entries.length > 0) {
+            setMemories(prev => [...memResult.entries!, ...prev]);
+            if (!doNotes) {
+              setNoteStatus(`Extracted ${memResult.entries.length} memories`);
+            }
+            // Append extracted content to the matching project doc(s)
+            const newContent = memResult.entries!.map((e: MemoryEntry) =>
+              `## ${e.type}\n- ${e.content.slice(0, 200)}\n`
+            ).join('\n');
+            setMemoryDocs(prev => {
+              const now = Date.now();
+              const target = allProjects[0];
+              let updated = [...prev];
+              if (target) {
+                const idx = updated.findIndex(d => d.projectName === target);
+                if (idx >= 0) {
+                  updated[idx] = { ...updated[idx], content: updated[idx].content + '\n' + newContent, updatedAt: now };
+                  return updated;
+                }
+              }
+              // Fallback: update last doc
+              if (updated.length > 0) {
+                const lastIdx = updated.length - 1;
+                updated[lastIdx] = { ...updated[lastIdx], content: updated[lastIdx].content + '\n' + newContent, updatedAt: now };
+              }
+              return updated;
+            });
+          } else if (!doNotes) {
+            setNoteStatus('No new memories found in this conversation');
+          }
+        } catch { /* memory extraction is optional */ }
       }
     } catch (err: any) {
-      setNoteStatus('Note generation error: ' + (err.message || 'Unknown error'));
+      setNoteStatus('Error: ' + (err.message || 'Unknown error'));
     }
 
-    convMonitorRef.current = { phase: 'idle', question: '', answerBuffer: '', tabId: '', tabName: '', silenceTimer: null, maxWaitTimer: null };
+    convMonitorRef.current = { phase: 'idle', question: '', answerBuffer: '', tabId: '', tabName: '', triggeredByNotes: false, silenceTimer: null, maxWaitTimer: null };
     setTimeout(() => setNoteStatus(''), 4000);
   }, [apiConfig]);
 
@@ -168,7 +291,7 @@ function App() {
       });
       // auto-switch to newly created tab (from menu or folder open)
       setActiveTabId(tab.tabId);
-      setTimeout(() => termRef.current?.focus(), 80);
+      setTimeout(() => termRefs.current[activeTabId]?.focus(), 80);
     });
 
     const unsubClosed = window.electronAPI.onTabClosed(({ tabId, activeTabId: newActive }) => {
@@ -178,7 +301,7 @@ function App() {
 
     const unsubActivate = window.electronAPI.onActivateTab((tabId) => {
       setActiveTabId(tabId);
-      setTimeout(() => termRef.current?.focus(), 50);
+      setTimeout(() => termRefs.current[activeTabId]?.focus(), 50);
     });
 
     return () => {
@@ -279,12 +402,23 @@ function App() {
     return () => document.removeEventListener('paste', onPaste);
   }, []);
 
-  // Load notes on mount
+  // Load notes, memories, and memory docs on mount
   useEffect(() => {
     window.electronAPI.loadNotes().then(setNotes).catch(() => {});
+    window.electronAPI.loadMemories({}).then(setMemories).catch(() => {});
+    window.electronAPI.loadMemoryDocs().then(setMemoryDocs).catch(() => {});
   }, []);
 
-  // Listen for Notes menu IPC events
+  // Persist memory docs to disk whenever they change
+  const memoryDocsRef = useRef(memoryDocs);
+  memoryDocsRef.current = memoryDocs;
+  useEffect(() => {
+    if (memoryDocs.length > 0) {
+      window.electronAPI.saveAllMemoryDocs({ docs: memoryDocs }).catch(() => {});
+    }
+  }, [memoryDocs]);
+
+  // Listen for Notes / Memory menu IPC events
   useEffect(() => {
     const unsubs = [
       window.electronAPI.onToggleNoteMode(() => setNoteMode(v => !v)),
@@ -294,8 +428,14 @@ function App() {
         setWeatherType(data.type as WeatherType);
         setWeatherIntensity(data.intensity as WeatherIntensity);
       }),
-    ];
-    return () => unsubs.forEach(fn => fn());
+      window.electronAPI.onOpenCostPanel(() => setCostPanelOpen(true)),
+      window.electronAPI.onOpenMemoryTravel(() => setMemorySidebarOpen(true)),
+    ].filter(Boolean);
+    const cleanups: (() => void)[] = [];
+    for (const s of unsubs) {
+      if (typeof s === 'function') cleanups.push(s);
+    }
+    return () => cleanups.forEach(fn => fn());
   }, []);
 
   // Monitor PTY output for conversation detection (silence-based)
@@ -421,6 +561,49 @@ function App() {
     };
   }, []);
 
+  // Auto-diff: when AI finishes output, check for file changes
+  const lastIndicatorRef = useRef<Record<string, IndicatorStatus>>({});
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const diffToastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (!autoDiffEnabled) return;
+    for (const tabId of Object.keys(tabIndicators.current)) {
+      const prev = lastIndicatorRef.current[tabId];
+      const curr = tabIndicators.current[tabId]?.status;
+      lastIndicatorRef.current[tabId] = curr;
+      if (prev === 'running' && curr && curr !== 'running' && curr !== 'error') {
+        const tab = tabsRef.current.find(t => t.tabId === tabId);
+        const dir = tabCwdOverrides.current[tabId] || tab?.projectPath || tab?.cwd;
+        if (!dir) continue;
+        window.electronAPI.getChangedFiles(dir).then(files => {
+          if (files && files.length > 0) {
+            setDiffToast({ tabId, dir, files });
+            if (diffToastTimer.current) clearTimeout(diffToastTimer.current);
+            diffToastTimer.current = setTimeout(() => setDiffToast(null), 12000);
+          }
+        }).catch(() => {});
+      }
+    }
+  }, [indicatorTick, autoDiffEnabled]);
+
+  // Auto-send queued correction when AI finishes
+  useEffect(() => {
+    if (!correctionQueued || !activeTabId) return;
+    const entry = tabIndicators.current[activeTabId];
+    if (!entry || entry.status === 'running' || entry.status === 'waiting') return;
+    // AI has finished, send the correction
+    window.electronAPI.writeToTerminal(activeTabId, correctionQueued + '\r');
+    setCorrectionQueued(null);
+  }, [indicatorTick, correctionQueued, activeTabId]);
+
+  // Cleanup diff toast timer
+  useEffect(() => {
+    return () => {
+      if (diffToastTimer.current) clearTimeout(diffToastTimer.current);
+    };
+  }, []);
+
   const handleSwitchTab = useCallback(async (tabId: string) => {
     // Clear indicator for the tab being activated
     const entry = tabIndicators.current[tabId];
@@ -434,7 +617,7 @@ function App() {
     if (tabId === activeTabId) return;
     const result = await window.electronAPI.switchTab(tabId);
     setActiveTabId(result.tabId);
-    setTimeout(() => termRef.current?.focus(), 50);
+    setTimeout(() => termRefs.current[activeTabId]?.focus(), 50);
   }, [activeTabId]);
 
   const handleCloseTab = useCallback(async (tabId: string) => {
@@ -494,7 +677,7 @@ function App() {
         }).catch(() => {});
       }
     }
-    termRef.current?.focus();
+    termRefs.current[activeTabId]?.focus();
   }, [writing, activeTabId]);
 
   const handleResumeSession = useCallback(async (tool: string, id: string, command: string, cwd: string, projectPath: string) => {
@@ -513,12 +696,66 @@ function App() {
       }
       window.electronAPI.writeToTerminal(tab.tabId, command);
       addRecentCommand(command, 'panel');
+      // Set session for QuestionNavStrip
+      tabSessions.current = { ...tabSessions.current, [tab.tabId]: { sessionId: id, tool } };
+      setSessionTick(t => t + 1);
       window.dispatchEvent(new CustomEvent('refresh-recent'));
-      termRef.current?.focus();
+      termRefs.current[activeTabId]?.focus();
     } catch {
       setWriting(false);
     }
   }, [writing]);
+
+  // Jump to conversation from CostPanel
+  const handleCostJump = useCallback(async (tool: string, id: string, cwd: string) => {
+    if (writing) return;
+    setWriting(true);
+    try {
+      const tab = await window.electronAPI.createTab(cwd || null, null);
+      commandPending.current.add(tab.tabId);
+      let cmd: string;
+      if (tool === 'cc') cmd = `claude -r "${id}"`;
+      else if (tool === 'codex') cmd = `codex resume ${id}`;
+      else if (tool === 'reasonix') cmd = `reasonix -c "${id}"`;
+      else { setWriting(false); return; }
+      window.electronAPI.writeToTerminal(tab.tabId, cmd);
+      addRecentCommand(cmd, 'panel');
+      // Set session for QuestionNavStrip
+      tabSessions.current = { ...tabSessions.current, [tab.tabId]: { sessionId: id, tool } };
+      setSessionTick(t => t + 1);
+      window.dispatchEvent(new CustomEvent('refresh-recent'));
+      termRefs.current[activeTabId]?.focus();
+    } catch {
+      setWriting(false);
+    }
+  }, [writing]);
+
+  const injectContextIntoConfigs = useCallback(async (command: string, tab: TabState) => {
+    if (!tab) return;
+    try {
+      // Search memories and notes relevant to this command
+      const relevantMemories = await window.electronAPI.searchMemories(command, { limit: 8 });
+      const relevantNotes = await window.electronAPI.searchNotes(command, 5);
+
+      if (relevantMemories.length === 0 && relevantNotes.length === 0) return;
+
+      // Inject into project CLAUDE.md + AGENTS.md
+      const cwd = tabCwdOverrides.current[activeTabId] || tab.projectPath || tab.cwd;
+      const TOOL_DOCS = [
+        { method: 'POST', path: '/api/commands', description: '新增/覆盖自定义命令' },
+        { method: 'GET', path: '/api/commands', description: '列出所有自定义命令' },
+        { method: 'POST', path: '/api/memory', description: '存入项目记忆' },
+        { method: 'GET', path: '/api/memory/search?q=关键词', description: '搜索记忆' },
+        { method: 'GET', path: '/api/notes/search?q=关键词', description: '搜索学习笔记' },
+        { method: 'GET', path: '/api/project/state', description: '查询项目状态' },
+      ];
+
+      await window.electronAPI.syncAllConfigs(cwd, relevantMemories, relevantNotes, TOOL_DOCS, {
+        name: tab.name,
+        stage: '开发中',
+      });
+    } catch { /* silent failure — injection is best-effort */ }
+  }, [activeTabId]);
 
   const handleCommandCapture = useCallback((command: string) => {
     addRecentCommand(command, 'terminal');
@@ -543,9 +780,57 @@ function App() {
       }
     }
 
-    if (!noteMode) return;
+    // Detect session commands for QuestionNavStrip
+    // Match resume commands regardless of position in string, quotes optional
+    const ccResume = command.match(/claude\s+(?:-r|--resume)\s+"?([a-f0-9-]{30,40})"?/i);
+    const cxResume = command.match(/codex\s+resume\s+(\S+)/i);
+    const rxResume = command.match(/reasonix\s+(?:-c|--continue)\s+"?([^"\s]{10,50})"?/i);
+    const ccNew = !ccResume && /(?:^|[;&|])\s*claude\b/i.test(command);
+    const cxNew = !cxResume && /(?:^|[;&|])\s*codex\b/i.test(command);
+    const rxNew = !rxResume && /(?:^|[;&|])\s*reasonix\b/i.test(command);
+
+    if (ccResume && activeTabId) {
+      tabSessions.current = { ...tabSessions.current, [activeTabId]: { sessionId: ccResume[1], tool: 'cc' } };
+      setSessionTick(t => t + 1);
+    } else if (cxResume && activeTabId) {
+      tabSessions.current = { ...tabSessions.current, [activeTabId]: { sessionId: cxResume[1], tool: 'codex' } };
+      setSessionTick(t => t + 1);
+    } else if (rxResume && activeTabId) {
+      tabSessions.current = { ...tabSessions.current, [activeTabId]: { sessionId: rxResume[1], tool: 'reasonix' } };
+      setSessionTick(t => t + 1);
+    } else if ((ccNew || cxNew || rxNew) && activeTabId) {
+      // New session — scan for it more aggressively
+      const capturedTabId = activeTabId;
+      const newTool = ccNew ? 'cc' : cxNew ? 'codex' : 'reasonix';
+
+      // Try multiple scan attempts at different intervals for better reliability.
+      // AI CLIs can take variable time to initialize and write session files.
+      const cwd = tabCwdOverrides.current[activeTabId] || activeTab?.projectPath || activeTab?.cwd;
+      const scanAttempts = [1500, 3000, 5000, 8000, 15000, 25000];
+      for (const delay of scanAttempts) {
+        setTimeout(async () => {
+          if (tabSessions.current[capturedTabId]) return;
+          try {
+            const data = await window.electronAPI.scanSessions();
+            const list = ((data as any)[newTool] || []) as any[];
+            // Prefer sessions in the same working directory to avoid matching wrong sessions
+            const sorted = [...list]
+              .filter((s: any) => !cwd || !s.cwd || s.cwd === cwd || s.cwd.startsWith(cwd))
+              .sort((a: any, b: any) => b.updatedAt - a.updatedAt);
+            if (sorted.length > 0 && !tabSessions.current[capturedTabId]) {
+              tabSessions.current = { ...tabSessions.current, [capturedTabId]: { sessionId: sorted[0].id, tool: newTool } };
+              setSessionTick(t => t + 1);
+            }
+          } catch { /* */ }
+        }, delay);
+      }
+    }
+
+    // Memory mode and note mode are independent. Either one triggers conversation monitoring.
+    if (!noteMode && !memoryModeRef.current) return;
     if (!apiConfig.apiKey) {
-      setNoteStatus('Configure API key in Settings to enable note generation.');
+      if (noteMode) setNoteStatus('请先在设置中配置 API Key');
+      if (memoryModeRef.current) setNoteStatus('请先在设置中配置 API Key 以启用记忆提取');
       setTimeout(() => setNoteStatus(''), 4000);
       return;
     }
@@ -553,6 +838,46 @@ function App() {
 
     const tab = activeTab;
     if (!tab) return;
+
+    // Auto-create/update memory doc when memory mode is on
+    // Only use tab.projectPath (deterministic) — AI handles project identification at summarization time
+    if (memoryModeRef.current) {
+      const now = Date.now();
+      const tabProjectPath = tab.projectPath;
+      setMemoryDocs(prev => {
+        let updated = [...prev];
+
+        if (tabProjectPath) {
+          const existingIdx = updated.findIndex(d => d.projectName === tabProjectPath);
+          if (existingIdx >= 0) {
+            updated[existingIdx] = { ...updated[existingIdx], updatedAt: now };
+          } else {
+            updated.push({
+              id: `memdoc-${Date.now()}-${tabProjectPath.slice(0, 10)}`,
+              name: tabProjectPath,
+              content: '',
+              projectName: tabProjectPath,
+              conversationType: 'project',
+              updatedAt: now,
+            });
+          }
+        }
+
+        // If no projectPath and no docs at all, create a generic chat doc
+        if (!tabProjectPath && updated.length === 0) {
+          updated.push({
+            id: `memdoc-${Date.now()}-chat`,
+            name: '对话-1',
+            content: '',
+            projectName: null,
+            conversationType: 'chat',
+            updatedAt: now,
+          });
+        }
+
+        return updated;
+      });
+    }
 
     const SILENCE_MS = 2500;
     const MAX_WAIT_MS = 60000;
@@ -563,10 +888,14 @@ function App() {
       answerBuffer: '',
       tabId: tab.tabId,
       tabName: tab.name,
+      triggeredByNotes: noteMode,
       silenceTimer: setTimeout(() => handleSummarize(), SILENCE_MS),
       maxWaitTimer: setTimeout(() => handleSummarize(), MAX_WAIT_MS),
     };
-  }, [noteMode, apiConfig, activeTab, handleSummarize]);
+
+    // Inject relevant memories + notes into CLI configs
+    injectContextIntoConfigs(command, tab);
+  }, [noteMode, apiConfig, activeTab, handleSummarize, injectContextIntoConfigs]);
 
   const handleThemeApply = useCallback((t: ThemeState) => {
     setTheme(t);
@@ -579,7 +908,7 @@ function App() {
     if (!activeTabId) return;
     addRecentCommand('(识图)', 'panel');
     window.electronAPI.writeToTerminal(activeTabId, text);
-    termRef.current?.focus();
+    termRefs.current[activeTabId]?.focus();
   }, [activeTabId]);
 
   const handleOpenOCR = useCallback(() => {
@@ -627,9 +956,206 @@ function App() {
     URL.revokeObjectURL(url);
   }, []);
 
+  // Memory CRUD
+  const handleUpdateMemory = useCallback(async (memoryId: string, updates: Partial<MemoryEntry>) => {
+    const success = await window.electronAPI.updateMemory(memoryId, updates);
+    if (success) {
+      setMemories(prev => prev.map(m => m.id === memoryId ? { ...m, ...updates, updatedAt: new Date().toISOString() } : m));
+    }
+  }, []);
+
+  const handleDeleteMemory = useCallback(async (memoryId: string) => {
+    const success = await window.electronAPI.deleteMemory(memoryId);
+    if (success) {
+      setMemories(prev => prev.filter(m => m.id !== memoryId));
+    }
+  }, []);
+
+  const handleRefreshMemories = useCallback(async () => {
+    const mems = await window.electronAPI.loadMemories({});
+    setMemories(mems);
+  }, []);
+
+  // Scan historical sessions on mount and when memorySidebar opens
+  useEffect(() => {
+    if (!memorySidebarOpen) return;
+    window.electronAPI.scanSessions().then((data) => {
+      const sessions: { id: string; tool: string; title: string }[] = [];
+      for (const tool of ['cc', 'codex', 'reasonix'] as const) {
+        for (const s of (data[tool] || [])) {
+          sessions.push({ id: s.id, tool, title: s.title || s.id });
+        }
+      }
+      setHistoricalSessions(sessions);
+    }).catch(() => {});
+  }, [memorySidebarOpen]);
+
+  const handleSaveMemoryDoc = useCallback((docId: string, content: string) => {
+    setMemoryDocs(prev => prev.map(d => d.id === docId ? { ...d, content, updatedAt: Date.now() } : d));
+  }, []);
+
+  const handleTransferMemoryDoc = useCallback(async (docId: string, cli: string, conversationId: string | null) => {
+    const doc = memoryDocs.find(d => d.id === docId);
+    if (!doc) return;
+    const cwd = activeTab?.projectPath || activeTab?.cwd;
+    if (!cwd) return;
+
+    try {
+      // Convert document content to memory entry and sync
+      const memEntry: Partial<MemoryEntry> = {
+        type: 'truth_source',
+        content: doc.content.slice(0, 500),
+        context: `From memory doc: ${doc.name}`,
+        project: doc.projectName || cwd,
+        tags: ['memory-transfer'],
+        importance: 4,
+        status: 'active',
+        confidence: 'high',
+      };
+      const result = await window.electronAPI.addMemory(memEntry);
+      if (result.memory) {
+        setMemories(prev => [result.memory!, ...prev]);
+      }
+    } catch { /* transfer is best-effort */ }
+  }, [memoryDocs, activeTab]);
+
+  const handleInjectToCli = useCallback(async (params: { cli: string; memories: MemoryEntry[]; conversationId: string | null }) => {
+    const { cli, memories: mems, conversationId } = params;
+    const cwd = activeTab?.projectPath || activeTab?.cwd;
+    if (!cwd) return;
+
+    try {
+      const TOOL_DOCS = [
+        { method: 'POST', path: '/api/memory', description: '存入项目记忆' },
+        { method: 'GET', path: '/api/memory/search?q=关键词', description: '搜索记忆' },
+        { method: 'GET', path: '/api/notes/search?q=关键词', description: '搜索学习笔记' },
+        { method: 'GET', path: '/api/project/state', description: '查询项目状态' },
+      ];
+      await window.electronAPI.syncAllConfigs(cwd, mems, [], TOOL_DOCS, {
+        name: activeTab?.name || '',
+        stage: '开发中',
+      });
+
+      // For existing conversations, also write hint to terminal
+      if (conversationId && activeTabId) {
+        const hint = `\n\x1b[90m[MemoryTravel] 已注入 ${mems.length} 条记忆到项目配置，下次对话自动带上\x1b[0m\n`;
+        await window.electronAPI.writeToTerminal(activeTabId, hint);
+      }
+    } catch { /* best effort */ }
+  }, [activeTab, activeTabId]);
+
+  const handleShowQADetail = useCallback((sessionId: string, tool: string, index: number) => {
+    setQaDetailView({ sessionId, tool, index });
+  }, []);
+
+  const handleScrollToBottom = useCallback(() => {
+    termRefs.current[activeTabId]?.scrollToBottom();
+  }, []);
+
+  const handleToggleAutoDiff = useCallback(() => {
+    setAutoDiffEnabled(v => {
+      const next = !v;
+      try { localStorage.setItem('auto-diff-enabled', String(next)); } catch { /* ignore */ }
+      return next;
+    });
+    setDiffToast(null);
+  }, []);
+
+  const handleDismissDiffToast = useCallback(() => {
+    if (diffToastTimer.current) clearTimeout(diffToastTimer.current);
+    setDiffToast(null);
+  }, []);
+
+  const handleRevertAll = useCallback(async () => {
+    if (!diffToast) return;
+    for (const file of diffToast.files) {
+      await window.electronAPI.revertFile(diffToast.dir, file);
+    }
+    setDiffToast(null);
+  }, [diffToast]);
+
+  const handleQueueCorrection = useCallback((text: string) => {
+    setCorrectionQueued(text);
+  }, []);
+
+  const handleCancelQueue = useCallback(() => {
+    setCorrectionQueued(null);
+  }, []);
+
+  // Track buffer line numbers + command text when a command is entered in a terminal
+  const handleCommandAtLine = useCallback((commandText: string, lineNumber: number) => {
+    if (!activeTabId) return;
+    const entries = commandLinePositions.current[activeTabId] || [];
+    entries.push({ line: lineNumber, text: commandText });
+    commandLinePositions.current = { ...commandLinePositions.current, [activeTabId]: entries };
+  }, [activeTabId]);
+
+  // Navigate to a question: try recorded positions first, then Nth-occurrence buffer search.
+  // On success, caches the line position so future clicks hit Strategy A (O(1)).
+  const handleQuestionNavScrollToLine = useCallback((qIndex: number, fullQuestion: string) => {
+    console.log('[App] scrollTo Q#' + (qIndex + 1) + ' q="' + fullQuestion?.slice(0, 60) + '"');
+    if (!activeTabId || !fullQuestion) return;
+    const session = tabSessions.current[activeTabId];
+    if (!session) { console.log('[App] no session for tab'); return; }
+
+    const normalize = (t: string) => t.replace(/\s+/g, ' ').trim();
+    const needle = normalize(fullQuestion);
+
+    // Strategy A: try already-cached positions
+    const entries = commandLinePositions.current[activeTabId] || [];
+    for (const entry of entries) {
+      if (normalize(entry.text) === needle) {
+        console.log('[App] Strategy A hit line=' + entry.line);
+        termRefs.current[activeTabId]?.scrollToLine(entry.line);
+        return;
+      }
+    }
+
+    // Strategy B: Nth-occurrence forward buffer search
+    console.log('[App] Strategy B: buffer search, activeTerm=' + !!termRefs.current[activeTabId]);
+    if (!termRefs.current[activeTabId]) { console.log('[App] activeTerm is NULL!'); return; }
+
+    const foundLine = termRefs.current[activeTabId].scrollToText(fullQuestion, qIndex);
+    if (foundLine >= 0) {
+      // Cache for future Strategy A hits (Issue 3 fix)
+      const newEntries = [...entries, { line: foundLine, text: fullQuestion }];
+      commandLinePositions.current = { ...commandLinePositions.current, [activeTabId]: newEntries };
+      console.log('[App] cached position line=' + foundLine + ' total cached=' + newEntries.length);
+    }
+  }, [activeTabId]);
+
   const handleProjectOpen = useCallback((projectPath: string) => {
     addRecentProject(projectPath);
   }, []);
+
+  // Proactive session detection: when active tab has no known session,
+  // try getMostRecentSession as a fallback so QuestionNavStrip works.
+  useEffect(() => {
+    if (!activeTabId) return;
+    if (tabSessions.current[activeTabId]) return;
+    let cancelled = false;
+    // Try immediately, then retry after a delay (session file may not exist yet)
+    const attempt = () => {
+      if (cancelled || tabSessions.current[activeTabId]) return;
+      window.electronAPI.getMostRecentSession().then((s) => {
+        if (cancelled || !s) return;
+        if (!tabSessions.current[activeTabId]) {
+          tabSessions.current = { ...tabSessions.current, [activeTabId]: { sessionId: s.sessionId, tool: s.tool || 'cc' } };
+          setSessionTick(t => t + 1);
+        }
+      }).catch(() => {});
+    };
+    attempt();
+    const t1 = setTimeout(attempt, 3000);
+    const t2 = setTimeout(attempt, 8000);
+    return () => {
+      cancelled = true;
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [activeTabId]);
+
+  const activeSession = tabSessions.current[activeTabId];
 
   const glassActive = theme.mode === 'image' && theme.glassEnabled && theme.backgroundImage;
   const bgStyle: React.CSSProperties = {};
@@ -668,6 +1194,15 @@ function App() {
           onToggleNoteMode={() => setNoteMode(v => !v)}
           notesPanelOpen={notesPanelOpen}
           onToggleNotesPanel={() => setNotesPanelOpen(v => !v)}
+          memoryMode={memoryMode}
+          onToggleMemoryMode={() => {
+            setMemoryMode(v => {
+              const next = !v;
+              localStorage.setItem('memory-mode', String(next));
+              return next;
+            });
+          }}
+          onOpenMemorySidebar={() => setMemorySidebarOpen(true)}
         />
         <div className="main-content">
           <CommandPanel
@@ -678,28 +1213,111 @@ function App() {
             onOpenOCR={handleOpenOCR}
             onOpenFileDiff={handleOpenFileDiff}
             onResumeSession={handleResumeSession}
+            autoDiffEnabled={autoDiffEnabled}
+            onToggleAutoDiff={handleToggleAutoDiff}
           />
+          <div className="terminal-area">
           <div className="terminal-wrapper">
             {loading ? (
               <div className="loading-hint">正在连接终端...</div>
-            ) : activeTabId ? (
-              activeTab.type === 'canvas' ? (
-                <CanvasPanel
-                  key={activeTabId}
-                  tabId={activeTabId}
-                />
-              ) : (
-                <TerminalPanel
-                  key={activeTabId}
-                  ref={termRef}
-                  tabId={activeTabId}
-                  themeVersion={themeVersion}
-                  onCommandCapture={handleCommandCapture}
-                />
-              )
-            ) : (
+            ) : tabs.length === 0 ? (
               <div className="loading-hint">点击 + 新建标签</div>
+            ) : (
+              <>
+                {tabs.map(tab => (
+                  tab.type === 'canvas' ? (
+                    tab.tabId === activeTabId ? (
+                      <CanvasPanel
+                        key={tab.tabId}
+                        tabId={tab.tabId}
+                      />
+                    ) : null
+                  ) : (
+                    <TerminalPanel
+                      key={tab.tabId}
+                      ref={(instance) => {
+                        if (instance) {
+                          termRefs.current[tab.tabId] = instance;
+                        } else {
+                          delete termRefs.current[tab.tabId];
+                        }
+                      }}
+                      tabId={tab.tabId}
+                      visible={tab.tabId === activeTabId}
+                      themeVersion={themeVersion}
+                      onCommandCapture={handleCommandCapture}
+                      onCommandAtLine={handleCommandAtLine}
+                    />
+                  )
+                ))}
+              </>
             )}
+            {activeTab?.type === 'terminal' && (
+              <QuestionNavStrip
+                key={`qnav-${activeTabId}`}
+                sessionId={activeSession?.sessionId || null}
+                tool={activeSession?.tool || 'cc'}
+                onShowQADetail={handleShowQADetail}
+                onScrollToBottom={handleScrollToBottom}
+                onScrollToQuestion={handleQuestionNavScrollToLine}
+              />
+            )}
+            {activeTab?.type === 'terminal' && (
+              <AiInterventionBar
+                visible={getIndicatorStatus(activeTabId) === 'running' || getIndicatorStatus(activeTabId) === 'waiting'}
+                tool={activeSession?.tool || 'cc'}
+                correctionQueued={correctionQueued}
+                onQueueCorrection={handleQueueCorrection}
+                onCancelQueue={handleCancelQueue}
+              />
+            )}
+            {diffToast && activeTabId && (
+              <div className="diff-toast">
+                <span className="diff-toast-icon">&#x26A0;</span>
+                <span className="diff-toast-text">
+                  AI 修改了 <strong>{diffToast.files.length}</strong> 个文件
+                </span>
+                <button
+                  className="diff-toast-view-btn"
+                  onClick={() => {
+                    const dir = tabCwdOverrides.current[activeTabId] || activeTab?.projectPath || activeTab?.cwd;
+                    if (dir) {
+                      setFileDiffProjectPath(dir);
+                      setFileDiffOpen(true);
+                    }
+                    setDiffToast(null);
+                  }}
+                >
+                  查看变更
+                </button>
+                <button className="diff-toast-revert-btn" onClick={handleRevertAll}>
+                  回滚全部
+                </button>
+                <button className="diff-toast-close-btn" onClick={handleDismissDiffToast}>
+                  &times;
+                </button>
+              </div>
+            )}
+          </div>
+          {memorySidebarOpen && (
+            <MemorySidebar
+              open={memorySidebarOpen}
+              memoryMode={memoryMode}
+              memoryDocs={memoryDocs}
+              currentProjectName={activeTab?.projectPath || activeTab?.name || ''}
+              onClose={() => setMemorySidebarOpen(false)}
+              onToggleMemoryMode={() => {
+                setMemoryMode(v => {
+                  const next = !v;
+                  localStorage.setItem('memory-mode', String(next));
+                  return next;
+                });
+              }}
+              onSaveDoc={handleSaveMemoryDoc}
+              onTransferDoc={handleTransferMemoryDoc}
+              historicalSessions={historicalSessions}
+            />
+          )}
           </div>
           {notesPanelOpen && (
             <NotesPanel
@@ -745,6 +1363,20 @@ function App() {
       />
       {noteStatus && <div className="note-status-toast">{noteStatus}</div>}
       <WeatherEffect type={weatherType} intensity={weatherIntensity} />
+      {qaDetailView && (
+        <QADetailOverlay
+          sessionId={qaDetailView.sessionId}
+          tool={qaDetailView.tool}
+          index={qaDetailView.index}
+          onClose={() => setQaDetailView(null)}
+          onScrollToTerminal={(text) => termRefs.current[activeTabId]?.scrollToText(text)}
+        />
+      )}
+      <CostPanel
+        open={costPanelOpen}
+        onClose={() => setCostPanelOpen(false)}
+        onJump={handleCostJump}
+      />
     </div>
   );
 }

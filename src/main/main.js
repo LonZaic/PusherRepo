@@ -6,9 +6,13 @@ const { execSync } = require('child_process');
 const pty = require('node-pty');
 const { createWorker } = require('tesseract.js');
 const { scanAllSessions } = require('./sessionScanner');
-const { loadAllNotes, addNote, updateNote, deleteNote, generateMarkdown } = require('./noteManager');
-const { summarizeQA } = require('./aiSummarizer');
+const { loadAllNotes, addNote, updateNote, deleteNote, generateMarkdown, searchNotes } = require('./noteManager');
+const { summarizeQA, extractMemoryFromQA } = require('./aiSummarizer');
 const { stripAnsi } = require('./ansiStripper');
+const { addMemory, updateMemory, deleteMemory, searchMemories, getActiveMemories, generateContextMarkdown, loadAllMemoryDocs, saveAllMemoryDocs, deleteMemoryDoc } = require('./memoryManager');
+const { importConfig, exportConfig, syncAllConfigs, readConfigFile, detectDifferences, buildTermpushSection, resolveProjectConfigPath, KNOWN_CONFIGS } = require('./configInterchange');
+const { buildHandoffDoc, buildProjectStateJson } = require('./handoffBuilder');
+const { scanSessionTokens, scanAllSessionTokens, scanSessionQuestions, scanSessionQADetail, findMostRecentSession } = require('./tokenScanner');
 
 // Prevent "A JavaScript error occurred in the main process" dialog
 process.on('uncaughtException', (err) => {
@@ -342,41 +346,40 @@ function buildMenu() {
         {
           label: 'Rain',
           submenu: [
-            {
-              label: 'Light Rain  🌂',
-              click: () => sendToFocused('weather-change', { type: 'rain', intensity: 'light' }),
-            },
-            {
-              label: 'Medium Rain  🌧',
-              click: () => sendToFocused('weather-change', { type: 'rain', intensity: 'medium' }),
-            },
-            {
-              label: 'Heavy Rain  ⛈',
-              click: () => sendToFocused('weather-change', { type: 'rain', intensity: 'heavy' }),
-            },
+            { label: 'Light Rain  🌂', click: () => sendToFocused('weather-change', { type: 'rain', intensity: 'light' }) },
+            { label: 'Medium Rain  🌧', click: () => sendToFocused('weather-change', { type: 'rain', intensity: 'medium' }) },
+            { label: 'Heavy Rain  ⛈', click: () => sendToFocused('weather-change', { type: 'rain', intensity: 'heavy' }) },
           ],
         },
         {
           label: 'Snow',
           submenu: [
-            {
-              label: 'Light Snow  ❄',
-              click: () => sendToFocused('weather-change', { type: 'snow', intensity: 'light' }),
-            },
-            {
-              label: 'Medium Snow  🌨',
-              click: () => sendToFocused('weather-change', { type: 'snow', intensity: 'medium' }),
-            },
-            {
-              label: 'Heavy Snow  ❄️',
-              click: () => sendToFocused('weather-change', { type: 'snow', intensity: 'heavy' }),
-            },
+            { label: 'Light Snow  ❄', click: () => sendToFocused('weather-change', { type: 'snow', intensity: 'light' }) },
+            { label: 'Medium Snow  🌨', click: () => sendToFocused('weather-change', { type: 'snow', intensity: 'medium' }) },
+            { label: 'Heavy Snow  ❄️', click: () => sendToFocused('weather-change', { type: 'snow', intensity: 'heavy' }) },
           ],
         },
         { type: 'separator' },
+        { label: 'Turn Off Weather', click: () => sendToFocused('weather-change', { type: 'off', intensity: 'light' }) },
+      ],
+    },
+    {
+      label: 'Cost',
+      submenu: [
         {
-          label: 'Turn Off Weather',
-          click: () => sendToFocused('weather-change', { type: 'off', intensity: 'light' }),
+          label: 'Open Cost Panel',
+          accelerator: 'CmdOrCtrl+Shift+C',
+          click: () => sendToFocused('open-cost-panel'),
+        },
+      ],
+    },
+    {
+      label: 'MemoryTravel',
+      submenu: [
+        {
+          label: 'Open MemoryTravel',
+          accelerator: 'CmdOrCtrl+Shift+M',
+          click: () => sendToFocused('open-memory-travel'),
         },
       ],
     },
@@ -614,6 +617,46 @@ ipcMain.handle('scan-sessions', () => {
   return scanAllSessions();
 });
 
+ipcMain.handle('get-session-tokens', (_event, { sessionId, tool }) => {
+  try {
+    return scanSessionTokens(sessionId, tool || 'cc');
+  } catch (err) {
+    return { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, costCny: 0, models: {}, error: err.message };
+  }
+});
+
+ipcMain.handle('get-session-questions', (_event, { sessionId, tool }) => {
+  try {
+    return scanSessionQuestions(sessionId, tool || 'cc');
+  } catch (err) {
+    return [];
+  }
+});
+
+ipcMain.handle('get-session-qa-detail', (_event, { sessionId, tool, index }) => {
+  try {
+    return scanSessionQADetail(sessionId, tool || 'cc', index);
+  } catch (err) {
+    return null;
+  }
+});
+
+ipcMain.handle('get-most-recent-session', () => {
+  try {
+    return findMostRecentSession();
+  } catch (err) {
+    return null;
+  }
+});
+
+ipcMain.handle('get-all-session-tokens', () => {
+  try {
+    return scanAllSessionTokens();
+  } catch (err) {
+    return [];
+  }
+});
+
 ipcMain.handle('ocr-recognize', async (_event, dataUrl) => {
   const worker = await createWorker('chi_sim+eng', 1, {
     langPath: 'https://cdn.jsdelivr.net/gh/naptha/tessdata@gh-pages/4.0.0/',
@@ -687,6 +730,151 @@ ipcMain.handle('export-notes', async (_event, { noteIds }) => {
 ipcMain.handle('get-notes-path', async () => {
   const { getNotesFilePath } = require('./noteManager');
   return getNotesFilePath();
+});
+
+// ---- Search Notes ----
+ipcMain.handle('search-notes', async (_event, { query, limit }) => {
+  try { return searchNotes(query, { limit }); } catch (err) { return []; }
+});
+
+// ---- Memory IPC ----
+ipcMain.handle('load-memories', async (_event, { project, type, includeSuperseded } = {}) => {
+  try {
+    return searchMemories('', { project, type, includeSuperseded, limit: 200 });
+  } catch (err) { return []; }
+});
+
+ipcMain.handle('search-memories', async (_event, { query, project, type, limit, includeSuperseded }) => {
+  try { return searchMemories(query || '', { project, type, limit: limit || 10, includeSuperseded }); } catch (err) { return []; }
+});
+
+ipcMain.handle('add-memory', async (_event, entry) => {
+  try {
+    const memory = {
+      id: 'mem-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+      type: entry.type || 'task_state',
+      content: entry.content || '',
+      context: entry.context || '',
+      project: entry.project || '',
+      source: entry.source || { cli: 'unknown', sessionId: '', questionIndex: -1 },
+      tags: entry.tags || [],
+      importance: Math.min(5, Math.max(1, entry.importance || 3)),
+      status: 'active',
+      supersededBy: null,
+      confidence: entry.confidence || 'medium',
+      replaces: entry.replaces || null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    addMemory(memory);
+    return { memory, error: null };
+  } catch (err) {
+    return { memory: null, error: err.message };
+  }
+});
+
+ipcMain.handle('update-memory', async (_event, { memoryId, updates }) => {
+  try { return updateMemory(memoryId, updates); } catch (err) { return false; }
+});
+
+ipcMain.handle('delete-memory', async (_event, { memoryId }) => {
+  try { return deleteMemory(memoryId); } catch (err) { return false; }
+});
+
+// ---- MemoryDoc IPC ----
+ipcMain.handle('load-memory-docs', async () => {
+  try { return loadAllMemoryDocs(); } catch (err) { return []; }
+});
+
+ipcMain.handle('save-all-memory-docs', async (_event, { docs }) => {
+  try { saveAllMemoryDocs(docs); return true; } catch (err) { return false; }
+});
+
+ipcMain.handle('delete-memory-doc', async (_event, { docId }) => {
+  try { return deleteMemoryDoc(docId); } catch (err) { return false; }
+});
+
+ipcMain.handle('extract-memory', async (_event, { question, answer, config, projectName }) => {
+  try {
+    if (!config || !config.apiKey) return { entries: [], projects: [], error: 'API key not configured' };
+    const cleanedAnswer = stripAnsi(answer);
+    const result = await extractMemoryFromQA({ question, answer: cleanedAnswer, config, projectName });
+    if (result.error) return { entries: [], projects: [], error: result.error };
+    // Save extracted entries
+    const saved = [];
+    for (const entry of (result.entries || [])) {
+      const memory = {
+        id: 'mem-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        type: entry.type || 'task_state',
+        content: entry.content,
+        context: 'Q: ' + (question || '').slice(0, 200),
+        project: projectName || '',
+        source: { cli: 'cc', sessionId: '', questionIndex: -1 },
+        tags: entry.tags || [],
+        importance: entry.importance || 3,
+        status: 'active',
+        supersededBy: null,
+        confidence: entry.confidence || 'medium',
+        replaces: entry.replaces_hint || null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      addMemory(memory);
+      saved.push(memory);
+    }
+    return { entries: saved, projects: result.projects || [], error: null };
+  } catch (err) {
+    return { entries: [], projects: [], error: err.message };
+  }
+});
+
+// ---- Config Interchange IPC ----
+ipcMain.handle('import-config', async (_event, { filePath }) => {
+  try { return importConfig(filePath); } catch (err) { return { error: err.message }; }
+});
+
+ipcMain.handle('export-config', async (_event, { configKey, cwd, memories, notes, toolDocs, projectInfo }) => {
+  try {
+    let filePath;
+    if (configKey === 'claude-md-global') {
+      filePath = KNOWN_CONFIGS['claude-md-global'].path;
+    } else {
+      filePath = resolveProjectConfigPath(cwd, configKey);
+    }
+    const ok = exportConfig({ filePath, memories, notes, toolDocs, projectInfo });
+    return { ok, path: filePath };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('sync-all-configs', async (_event, { cwd, memories, notes, toolDocs, projectInfo }) => {
+  try { return syncAllConfigs({ cwd, memories, notes, toolDocs, projectInfo }); } catch (err) { return []; }
+});
+
+ipcMain.handle('read-config-file', async (_event, { configKey, cwd }) => {
+  try {
+    let filePath;
+    if (configKey === 'claude-md-global') {
+      filePath = KNOWN_CONFIGS['claude-md-global'].path;
+    } else {
+      filePath = resolveProjectConfigPath(cwd, configKey);
+    }
+    return readConfigFile(filePath);
+  } catch (err) { return ''; }
+});
+
+ipcMain.handle('get-known-configs', async () => {
+  return Object.entries(KNOWN_CONFIGS).map(([key, val]) => ({ key, name: val.name, format: val.format }));
+});
+
+// ---- Handoff IPC ----
+ipcMain.handle('build-handoff', async (_event, { projectName, projectCwd, projectStack, projectStage }) => {
+  try { return buildHandoffDoc({ projectName, projectCwd, projectStack, projectStage }); } catch (err) { return '# Error\n' + err.message; }
+});
+
+ipcMain.handle('build-project-state', async (_event, { projectName }) => {
+  try { return buildProjectStateJson(projectName); } catch (err) { return '{}'; }
 });
 
 // ---- File Diff IPC ----
@@ -912,9 +1100,269 @@ ipcMain.handle('resolve-path', (_event, cwd, target) => {
   }
 });
 
+// ---- Local HTTP Server (Agent API) ----
+let httpServer = null;
+const HTTP_PORT = 19527;
+
+function getToolDocs() {
+  return [
+    { method: 'POST', path: '/api/commands', description: '新增/覆盖自定义命令' },
+    { method: 'GET', path: '/api/commands', description: '列出所有自定义命令' },
+    { method: 'PUT', path: '/api/commands/:name', description: '覆盖指定自定义命令' },
+    { method: 'DELETE', path: '/api/commands/:name', description: '删除自定义命令' },
+    { method: 'POST', path: '/api/memory', description: '存入项目记忆' },
+    { method: 'GET', path: '/api/memory?project=项目名&type=类型', description: '查询项目记忆' },
+    { method: 'GET', path: '/api/memory/search?q=关键词', description: '搜索记忆' },
+    { method: 'PUT', path: '/api/memory/:id', description: '覆盖指定记忆' },
+    { method: 'GET', path: '/api/notes/search?q=关键词', description: '搜索学习笔记' },
+    { method: 'GET', path: '/api/project/state?project=项目名', description: '查询项目完整状态' },
+    { method: 'POST', path: '/api/project/task', description: '更新任务状态' },
+    { method: 'GET', path: '/api/config/export?format=claude-md', description: '导出配置' },
+    { method: 'POST', path: '/api/config/sync', description: '同步所有配置' },
+  ];
+}
+
+function startHttpServer() {
+  if (httpServer) return;
+  const http = require('http');
+
+  const server = http.createServer((req, res) => {
+    // CORS for localhost access
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url, 'http://localhost');
+    const pathname = url.pathname;
+    const parts = pathname.replace(/\/$/, '').split('/').filter(Boolean);
+
+    function json(data, status = 200) {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(data));
+    }
+
+    function readBody() {
+      return new Promise(resolve => {
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => {
+          try { resolve(JSON.parse(body)); } catch { resolve({}); }
+        });
+      });
+    }
+
+    // Route: /api/commands
+    if (pathname === '/api/commands') {
+      if (req.method === 'GET') {
+        try {
+          const fp = path.join(app.getPath('userData'), 'custom-commands.json');
+          let cmds = [];
+          if (fs.existsSync(fp)) {
+            cmds = JSON.parse(fs.readFileSync(fp, 'utf-8'));
+          }
+          json({ ok: true, data: cmds });
+        } catch { json({ ok: false, data: [] }); }
+      } else if (req.method === 'POST') {
+        readBody().then(body => {
+          try {
+            const fp = path.join(app.getPath('userData'), 'custom-commands.json');
+            let cmds = [];
+            if (fs.existsSync(fp)) cmds = JSON.parse(fs.readFileSync(fp, 'utf-8'));
+            const newCmd = {
+              id: 'cmd-' + Date.now(),
+              name: body.name || 'unnamed',
+              shortcut: body.shortcut || '',
+              template: body.template || '',
+              description: body.description || '',
+              createdAt: new Date().toISOString(),
+            };
+            cmds.push(newCmd);
+            const dir = path.dirname(fp);
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(fp, JSON.stringify(cmds, null, 2), 'utf-8');
+            json({ ok: true, message: 'Command ' + newCmd.name + ' saved', data: newCmd });
+          } catch (err) { json({ ok: false, error: err.message }, 500); }
+        });
+      } else if (req.method === 'PUT' && parts.length === 3) {
+        const cmdName = decodeURIComponent(parts[2]);
+        readBody().then(body => {
+          try {
+            const fp = path.join(app.getPath('userData'), 'custom-commands.json');
+            let cmds = [];
+            if (fs.existsSync(fp)) cmds = JSON.parse(fs.readFileSync(fp, 'utf-8'));
+            const idx = cmds.findIndex(c => c.name === cmdName);
+            if (idx >= 0) cmds[idx] = { ...cmds[idx], ...body, updatedAt: new Date().toISOString() };
+            else cmds.push({ id: 'cmd-' + Date.now(), name: cmdName, ...body });
+            fs.writeFileSync(fp, JSON.stringify(cmds, null, 2), 'utf-8');
+            json({ ok: true, message: 'Command ' + cmdName + ' updated' });
+          } catch (err) { json({ ok: false, error: err.message }, 500); }
+        });
+      } else if (req.method === 'DELETE' && parts.length === 3) {
+        const cmdName = decodeURIComponent(parts[2]);
+        try {
+          const fp = path.join(app.getPath('userData'), 'custom-commands.json');
+          let cmds = [];
+          if (fs.existsSync(fp)) cmds = JSON.parse(fs.readFileSync(fp, 'utf-8'));
+          cmds = cmds.filter(c => c.name !== cmdName);
+          fs.writeFileSync(fp, JSON.stringify(cmds, null, 2), 'utf-8');
+          json({ ok: true, message: 'Command ' + cmdName + ' deleted' });
+        } catch (err) { json({ ok: false, error: err.message }, 500); }
+      }
+      return;
+    }
+
+    // Route: /api/memory
+    if (pathname === '/api/memory') {
+      if (req.method === 'GET') {
+        const project = url.searchParams.get('project') || '';
+        const type = url.searchParams.get('type') || '';
+        const results = searchMemories('', { project: project || undefined, type: type || undefined, limit: 100 });
+        json({ ok: true, data: results });
+      } else if (req.method === 'POST') {
+        readBody().then(body => {
+          const entry = {
+            id: 'mem-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+            type: body.type || 'task_state',
+            content: body.content || '',
+            context: body.context || '',
+            project: body.project || '',
+            source: { cli: 'cc', sessionId: '', questionIndex: -1 },
+            tags: body.tags || [],
+            importance: Math.min(5, Math.max(1, body.importance || 3)),
+            status: 'active',
+            supersededBy: null,
+            confidence: body.confidence || 'medium',
+            replaces: body.replaces || null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          addMemory(entry);
+          json({ ok: true, message: 'Memory saved', data: entry });
+        });
+      }
+      return;
+    }
+
+    if (pathname.startsWith('/api/memory/search')) {
+      const q = url.searchParams.get('q') || '';
+      const project = url.searchParams.get('project') || '';
+      const results = searchMemories(q, { project: project || undefined, limit: 10 });
+      json({ ok: true, data: results });
+      return;
+    }
+
+    if (pathname.startsWith('/api/memory/') && req.method === 'PUT' && parts.length === 3) {
+      const memId = parts[2];
+      readBody().then(body => {
+        updateMemory(memId, body);
+        json({ ok: true, message: 'Memory updated' });
+      });
+      return;
+    }
+
+    // Route: /api/notes/search
+    if (pathname === '/api/notes/search') {
+      const q = url.searchParams.get('q') || '';
+      const results = searchNotes(q, { limit: 10 });
+      json({ ok: true, data: results });
+      return;
+    }
+
+    if (pathname.startsWith('/api/notes/') && parts.length === 3) {
+      const noteId = parts[2];
+      const notes = loadAllNotes();
+      const note = notes.find(n => n.id === noteId);
+      json({ ok: !!note, data: note || null });
+      return;
+    }
+
+    // Route: /api/project/state
+    if (pathname === '/api/project/state') {
+      const projectName = url.searchParams.get('project') || '';
+      const state = JSON.parse(buildProjectStateJson(projectName));
+      json({ ok: true, data: state });
+      return;
+    }
+
+    // Route: /api/project/task
+    if (pathname === '/api/project/task') {
+      readBody().then(body => {
+        const entry = {
+          id: 'mem-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+          type: 'task_state',
+          content: body.task || '',
+          context: body.context || '',
+          project: body.project || '',
+          tags: body.status ? [body.status] : [],
+          importance: body.importance || 3,
+          status: 'active',
+          supersededBy: null,
+          confidence: 'high',
+          replaces: null,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        addMemory(entry);
+        json({ ok: true, message: 'Task updated', data: entry });
+      });
+      return;
+    }
+
+    // Route: /api/config/export
+    if (pathname === '/api/config/export') {
+      const format = url.searchParams.get('format') || 'claude-md';
+      const configKey = format === 'agents-md' ? 'agents-md' : 'claude-md-project';
+      const cwd = url.searchParams.get('cwd') || process.cwd();
+      const memories = getActiveMemories();
+      const notes = searchNotes('', { limit: 20 });
+      const toolDocs = getToolDocs();
+      const filePath = resolveProjectConfigPath(cwd, configKey);
+      const ok = exportConfig({ filePath, memories, notes, toolDocs, projectInfo: {} });
+      const content = readConfigFile(filePath);
+      json({ ok, path: filePath, content });
+      return;
+    }
+
+    // Route: /api/config/sync
+    if (pathname === '/api/config/sync') {
+      const cwd = url.searchParams.get('cwd') || process.cwd();
+      const memories = getActiveMemories();
+      const notes = searchNotes('', { limit: 20 });
+      const toolDocs = getToolDocs();
+      const results = syncAllConfigs({ cwd, memories, notes, toolDocs, projectInfo: {} });
+      json({ ok: true, data: results });
+      return;
+    }
+
+    // 404
+    json({ ok: false, error: 'Not found' }, 404);
+  });
+
+  server.listen(HTTP_PORT, '127.0.0.1', () => {
+    console.log('[TermPusher] Agent HTTP server listening on http://127.0.0.1:' + HTTP_PORT);
+  });
+
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.warn('[TermPusher] Port ' + HTTP_PORT + ' in use, agent API unavailable');
+    } else {
+      console.error('[TermPusher] HTTP server error:', err.message);
+    }
+  });
+
+  httpServer = server;
+}
+
 // ---- App lifecycle ----
 app.whenReady().then(() => {
   buildMenu();
+  startHttpServer();
   const ws = createWindowData(null);
   const tabId = createTab(ws, null, 'Terminal');
   ws.activeTabId = tabId;

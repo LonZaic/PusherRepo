@@ -90,6 +90,33 @@ function generateMarkdown(notes) {
   return header + body;
 }
 
+function searchNotes(query, options = {}) {
+  const notes = loadAllNotes();
+  const { limit } = options;
+  const keywords = query.toLowerCase().split(/\s+/).filter(Boolean);
+
+  if (!query || keywords.length === 0) {
+    return notes.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, limit || 20);
+  }
+
+  const scored = notes.map(n => {
+    const haystack = (n.title + ' ' + n.summary + ' ' + (n.tags || []).join(' ') + ' ' + n.question).toLowerCase();
+    let score = 0;
+    for (const kw of keywords) {
+      if (haystack.includes(kw)) score++;
+      if (n.title.toLowerCase().includes(kw)) score += 3;
+      if ((n.tags || []).some(t => t.toLowerCase().includes(kw))) score += 2;
+    }
+    return { n, score };
+  });
+
+  return scored
+    .filter(r => r.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit || 10)
+    .map(r => r.n);
+}
+
 module.exports = {
   getNotesFilePath,
   loadAllNotes,
@@ -98,4 +125,5 @@ module.exports = {
   updateNote,
   deleteNote,
   generateMarkdown,
+  searchNotes,
 };
